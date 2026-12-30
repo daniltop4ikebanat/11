@@ -5166,20 +5166,8 @@
 		M.createSlider(hbSec, "Hitbox Size Z", 0, 50, HB1V1.SizeZ, function(v)
 			HB1V1.SizeZ = v;
 		end, 1, "combat.hitbox1v1.sizeZ");
-		M.createButton(hbSec, "Reset", function()
-			HB1V1.SizeX = 6.5;
-			HB1V1.SizeY = 6.7;
-			HB1V1.SizeZ = 3.0;
-			M.cfgScheduleSave();
-		end);
-
-
-		-- Рисовка ровно как в референсе backup (2).lua: BoxHandleAdornment (заливка)
-		-- + SelectionBox (рамка), оба на HumanoidRootPart с Adornee = hrp.
-		-- SelectionBox рисуется по Adornee.Size: серверный Hitbox игра локально
-		-- сбрасывает к OriginalSize (поэтому рамка оставалась маленькой), а HRP
-		-- не сбрасывается - контур и размер хитбокса всегда совпадают.
 		local frames = {}; -- [player] = { fill, outline, lastSize, lastColor, lastAnchor }
+		local origSizes = {}; -- [Player] = Vector3
 		local function removeFrame(player)
 			local rec = frames[player];
 			if rec then
@@ -5189,57 +5177,34 @@
 			end
 		end
 
-		local expanded = {}; -- [BasePart] = { orig = Vector3, canCollide = boolean, origSizeVal = Vector3? }
-		local function expandPart(part, size, keep)
-			keep[part] = true;
-			local rec = expanded[part];
-			if not rec then
-				local origSizeVal = nil;
-				local os = part:FindFirstChild("OriginalSize");
-				if os and os:IsA("Vector3Value") then
-					origSizeVal = os.Value;
-				end
-				rec = { orig = part.Size, canCollide = part.CanCollide, origSizeVal = origSizeVal, origSizeObj = os };
-				expanded[part] = rec;
-			end
-			if part.CanCollide then
-				pcall(function() part.CanCollide = false end);
-			end
-			if (part.Size - size).Magnitude > 0.01 then
-				pcall(function() part.Size = size end);
-			end
-			-- ВАЖНО: сервер сверяет Hitbox.Size с Hitbox.OriginalSize.Value.
-			-- Держим их одинаковыми, иначе бан (size_mismatch).
-			local os = rec.origSizeObj;
-			if os and os:IsA("Vector3Value") and (os.Value - size).Magnitude > 0.01 then
-				pcall(function() os.Value = size end);
-			end
-		end
-		local function restoreExpanded(part)
-			local rec = expanded[part];
-			if not rec then return end
-			expanded[part] = nil;
-			if part and part.Parent then
+
+		-- Рисовка ровно как в референсе backup (2).lua: BoxHandleAdornment (заливка)
+		-- + SelectionBox (рамка), оба на HumanoidRootPart с Adornee = hrp.
+		-- SelectionBox рисуется по Adornee.Size: серверный Hitbox игра локально
+		-- сбрасывает к OriginalSize (поэтому рамка оставалась маленькой), а HRP
+		-- не сбрасывается - контур и размер хитбокса всегда совпадают.
+		-- ??? ? ??????? backup (2).lua: ????????? HRP (?? Hitbox-????) ? ?? ??????? OriginalSize.
+		-- ?????? ? ???? ???? ????? ?? mismatch Hitbox.Size != Hitbox.OriginalSize.Value,
+		-- ??????? Hitbox-???? ?????? ?? ???????.
+		local function restorePlayer(player)
+			removeFrame(player);
+			local char = player and player.Character;
+			local hrp = char and char:FindFirstChild("HumanoidRootPart");
+			local orig = origSizes[player];
+			if hrp and hrp:IsA("BasePart") and orig then
 				pcall(function()
-					part.Size = rec.orig;
-					part.CanCollide = rec.canCollide;
-					local os = rec.origSizeObj;
-					if os and os.Parent and rec.origSizeVal then
-						os.Value = rec.origSizeVal;
-					end
+					hrp.Size = orig;
+					hrp.CanCollide = true;
 				end);
 			end
-		end
-		local function restoreAllExpanded()
-			local parts = {};
-			for part in pairs(expanded) do parts[#parts + 1] = part end;
-			for _, part in ipairs(parts) do restoreExpanded(part); end;
+			origSizes[player] = nil;
 		end
 		local function cleanup()
-			local plist = {};
-			for player in pairs(frames) do plist[#plist + 1] = player end;
-			for _, player in ipairs(plist) do removeFrame(player); end;
-			restoreAllExpanded();
+			for _, pl in ipairs(PlayersSvc:GetPlayers()) do
+				restorePlayer(pl);
+			end
+			for pl in pairs(frames) do removeFrame(pl); end
+			for pl in pairs(origSizes) do origSizes[pl] = nil; end
 		end
 
 		local function ensureAdorn(player, anchor, size, color)
@@ -5287,11 +5252,9 @@
 			return char, root;
 		end
 
-		-- Каждый Heartbeat: игра перезаписывает Hitbox.Size из OriginalSize,
-		-- поэтому размер применяем непрерывно, а не раз в 0.08 с.
 		local update = connectLive(RunService.Heartbeat, function()
 			if M.SAEnv.emolineUnloaded or not M.cfgState.ready or not HB1V1.Enabled then
-				if next(frames) or next(expanded) then cleanup(); end
+				if next(frames) or next(origSizes) then cleanup(); end
 				return;
 			end
 			local size = Vector3.new(
@@ -5299,46 +5262,40 @@
 				math.clamp(tonumber(HB1V1.SizeY) or 0, 0, 50),
 				math.clamp(tonumber(HB1V1.SizeZ) or 0, 0, 50)
 			);
-			if size.Magnitude == 0 then
-				if next(frames) or next(expanded) then cleanup(); end
-				return;
-			end
 			local showOutline = HB1V1.ShowOutline == true;
-			if not showOutline then
-				local plist = {};
-				for player in pairs(frames) do plist[#plist + 1] = player end;
-				for _, player in ipairs(plist) do removeFrame(player); end;
-			end
 			local color = HB1V1.Color;
-			local keep = {};
 			for _, player in ipairs(PlayersSvc:GetPlayers()) do
 				local char, root = getTargetCharacter(player);
 				if not root then
-					removeFrame(player);
+					restorePlayer(player);
 				else
-					-- ?? ??????? HumanoidRootPart: ?????? ??????? ??????? HRP/Hitbox.
-					-- ????????? ?????? Hitbox ? ?????????????? OriginalSize.Value (??. expandPart).
-					local hb = char:FindFirstChild("Hitbox");
-					if hb and hb:IsA("BasePart") then
-						expandPart(hb, size, keep);
-					end
-					if showOutline then
-						ensureAdorn(player, root, size, color);
+					if size.Magnitude > 0.01 then
+						if not origSizes[player] then
+							origSizes[player] = root.Size;
+						end
+						pcall(function()
+							root.CanCollide = false;
+							root.Size = size;
+						end);
+						if showOutline then
+							ensureAdorn(player, root, size, color);
+						else
+							removeFrame(player);
+						end
+					else
+						restorePlayer(player);
 					end
 				end
 			end
-			local stale = {};
-			for part in pairs(expanded) do
-				if not keep[part] then stale[#stale + 1] = part end;
-			end
-			for _, part in ipairs(stale) do restoreExpanded(part); end;
 		end);
-		connectLive(PlayersSvc.PlayerRemoving, removeFrame);
+		connectLive(PlayersSvc.PlayerRemoving, function(player)
+			restorePlayer(player);
+		end);
 		table.insert(emolineGenv._emolineUnloadCallbacks, function()
 			update:Disconnect();
 			cleanup();
 		end);
-  end
+	end
 
   -- ===== Unlimited Range: отдельная функция для ВСЕГО оружия (не зависит от Rage Silent Aim) =====
   do
