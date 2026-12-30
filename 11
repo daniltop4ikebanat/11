@@ -5189,12 +5189,17 @@
 			end
 		end
 
-		local expanded = {}; -- [BasePart] = { orig = Vector3, canCollide = boolean }
+		local expanded = {}; -- [BasePart] = { orig = Vector3, canCollide = boolean, origSizeVal = Vector3? }
 		local function expandPart(part, size, keep)
 			keep[part] = true;
 			local rec = expanded[part];
 			if not rec then
-				rec = { orig = part.Size, canCollide = part.CanCollide };
+				local origSizeVal = nil;
+				local os = part:FindFirstChild("OriginalSize");
+				if os and os:IsA("Vector3Value") then
+					origSizeVal = os.Value;
+				end
+				rec = { orig = part.Size, canCollide = part.CanCollide, origSizeVal = origSizeVal, origSizeObj = os };
 				expanded[part] = rec;
 			end
 			if part.CanCollide then
@@ -5202,6 +5207,12 @@
 			end
 			if (part.Size - size).Magnitude > 0.01 then
 				pcall(function() part.Size = size end);
+			end
+			-- ВАЖНО: сервер сверяет Hitbox.Size с Hitbox.OriginalSize.Value.
+			-- Держим их одинаковыми, иначе бан (size_mismatch).
+			local os = rec.origSizeObj;
+			if os and os:IsA("Vector3Value") and (os.Value - size).Magnitude > 0.01 then
+				pcall(function() os.Value = size end);
 			end
 		end
 		local function restoreExpanded(part)
@@ -5212,6 +5223,10 @@
 				pcall(function()
 					part.Size = rec.orig;
 					part.CanCollide = rec.canCollide;
+					local os = rec.origSizeObj;
+					if os and os.Parent and rec.origSizeVal then
+						os.Value = rec.origSizeVal;
+					end
 				end);
 			end
 		end
@@ -5302,12 +5317,12 @@
 					removeFrame(player);
 				else
 					-- HRP - основной расширяемый парт и якорь контура (как в референсе).
-					expandPart(root, size, keep);
-					-- Игровой Hitbox тоже расширяем локально, чтобы рейкасты пуль
-					-- по нему попадали в увеличенную коробку.
+					-- ?? ??????? HumanoidRootPart: ????????? ??????? ??????? ??????? HRP/Hitbox.
+					-- ????????? ?????? Hitbox ? ?????????????? OriginalSize.Value (??. expandPart).
 					local hb = char:FindFirstChild("Hitbox");
 					if hb and hb:IsA("BasePart") then
 						expandPart(hb, size, keep);
+					end
 					end
 					if showOutline then
 						ensureAdorn(player, root, size, color);
