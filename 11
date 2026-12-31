@@ -1236,7 +1236,7 @@
 		return;
   end
   end -- /key/webhook scope
-  local Config = {Enabled=true,MenuKey=Enum.KeyCode.P,PlayerListToggleKey=nil,SpecToggleKey=nil,SpecVisible=true,MenuBlurEnabled=true,MenuBlurPercent=65,Accent=Color3.fromRGB(0, 160, 255),Trigger={Active=false,Mode="Player",TriggerMode="Mode 1",WallCheck=false,Delay=0,LastShot=0,TriggerKey=Enum.KeyCode.T,MaxRange=70,FovTriggerActive=false,WeaponSwap={Enabled=false,Weapons={["[Revolver]"]=true,["[Double-Barrel SG]"]=true,["[Shotgun]"]=true,["[TacticalShotgun]"]=true},RevolverShots=1}},Targeting={Selected={}},Skybox={SelectedPreset="Default"},Utility={AutoReload=false,AutoReloadKeybind=nil,AutoMacro={Key=nil},RapidFire={Enabled=false,ToggleKey=nil,Delay=0.02}},SilentAim={Enabled=true,TargetMode="Hitbox",HitPart="Closest",AimPoint="Mass Center",UseFOV=true,FOV=90,MaxRange=250,SwitchDelay=150,TargetOnly=false,Key=nil,ShowFOV=false,FOVColor=Color3.fromRGB(255,255,255)},Autoshoot={Active=false,ShootDelayMs=200,ShotsPerTrigger=1,HoldKey=nil,HoldToShoot=false,LastTriggerTime=0,MultiHost=true},PlayerListVisible=true,Esp={Enabled=false,Boxes=true,Names=true,Health=true,OnlyTarget=true,ShowDowned=false,ShowStomped=false,GhostEnabled=false,DownedColor=Color3.fromRGB(255, 170, 0),StompedColor=Color3.fromRGB(255, 85, 0),BoxColor=Color3.fromRGB(255, 255, 255),NameColor=Color3.fromRGB(255, 255, 255),HpColor=Color3.fromRGB(255, 255, 255)},TriggerAllMode=false,UnlimitedRange={Enabled=false,Distance=1000},Combat={HitboxOverlay={Enabled=false,Color=Color3.fromRGB(37, 115, 184)},Hitbox1v1={Enabled=false,ShowOutline=true,IgnoreSelected=false,EnemyOnly=false,Color=Color3.fromRGB(37, 115, 184),SizeX=6.5,SizeY=6.7,SizeZ=3.0}},PanicMode={Enabled=true},GhostAdmin={Enabled=false},TitleShimmerSpeed=3.8};
+  local Config = {Enabled=true,MenuKey=Enum.KeyCode.P,PlayerListToggleKey=nil,SpecToggleKey=nil,SpecVisible=true,StaffToggleKey=nil,StaffVisible=true,MenuBlurEnabled=true,MenuBlurPercent=65,Accent=Color3.fromRGB(0, 160, 255),Trigger={Active=false,Mode="Player",TriggerMode="Mode 1",WallCheck=false,Delay=0,LastShot=0,TriggerKey=Enum.KeyCode.T,MaxRange=70,FovTriggerActive=false,WeaponSwap={Enabled=false,Weapons={["[Revolver]"]=true,["[Double-Barrel SG]"]=true,["[Shotgun]"]=true,["[TacticalShotgun]"]=true},RevolverShots=1}},Targeting={Selected={}},Skybox={SelectedPreset="Default"},Utility={AutoReload=false,AutoReloadKeybind=nil,AutoMacro={Key=nil},RapidFire={Enabled=false,ToggleKey=nil,Delay=0.02}},SilentAim={Enabled=true,TargetMode="Hitbox",HitPart="Closest",AimPoint="Mass Center",UseFOV=true,FOV=90,MaxRange=250,SwitchDelay=150,TargetOnly=false,Key=nil,ShowFOV=false,FOVColor=Color3.fromRGB(255,255,255)},Autoshoot={Active=false,ShootDelayMs=200,ShotsPerTrigger=1,HoldKey=nil,HoldToShoot=false,LastTriggerTime=0,MultiHost=true},PlayerListVisible=true,Esp={Enabled=false,Boxes=true,Names=true,Health=true,OnlyTarget=true,ShowDowned=false,ShowStomped=false,GhostEnabled=false,DownedColor=Color3.fromRGB(255, 170, 0),StompedColor=Color3.fromRGB(255, 85, 0),BoxColor=Color3.fromRGB(255, 255, 255),NameColor=Color3.fromRGB(255, 255, 255),HpColor=Color3.fromRGB(255, 255, 255)},TriggerAllMode=false,UnlimitedRange={Enabled=false,Distance=1000},Combat={HitboxOverlay={Enabled=false,Color=Color3.fromRGB(37, 115, 184)},Hitbox1v1={Enabled=false,ShowOutline=true,IgnoreSelected=false,EnemyOnly=false,Color=Color3.fromRGB(37, 115, 184),SizeX=6.5,SizeY=6.7,SizeZ=3.0}},PanicMode={Enabled=true},GhostAdmin={Enabled=false},TitleShimmerSpeed=3.8};
   local MODE_OFF = 0;
   local MODE_AUTOSHOOT = 1;
   local MODE_TRIGGER = 2;
@@ -2160,13 +2160,20 @@
 			local function tramp(self, key)
 				local c = newCtrl
 				local st = c.state
-				if st and key == "Hit" and self == c.mouse and st.active and not c.isCallerOurs() then
-					local pos = st.position
-					if typeof(pos) == "Vector3" then
-						if typeof(st.aimVel) == "Vector3" and st.updatedAt then
-							pos = pos + st.aimVel * math.clamp(os.clock() - st.updatedAt, 0, 0.05)
+				if st and self == c.mouse and st.active and not c.isCallerOurs() then
+					if key == "Hit" then
+						local pos = st.position
+						if typeof(pos) == "Vector3" then
+							if typeof(st.aimVel) == "Vector3" and st.updatedAt then
+								pos = pos + st.aimVel * math.clamp(os.clock() - st.updatedAt, 0, 0.05)
+							end
+							return CFrame.new(pos)
 						end
-						return CFrame.new(pos)
+					elseif key == "Target" then
+						local part = st.part
+						if typeof(part) == "Instance" and part.Parent then
+							return part
+						end
 					end
 				end
 				return c.orig(self, key)
@@ -5301,7 +5308,7 @@
 					-- которого сняли с таргета, hideAll(p) ниже вообще не вызовется
 					-- (тело цикла пропускается целиком), и его старый бокс зависнет
 					-- навсегда (та же природа бага, что чинили у FOV Trigger раньше).
-					if char and isAlive(p) and (not isKnockedOut(p)) then
+					if char and isAlive(p) and (not isKnockedOut(p)) and GetPlayerMode(p.Name) == MODE_TRIGGER then
 						local anchorPart = char:FindFirstChild("Hitbox");
 						if not (anchorPart and anchorPart:IsA("BasePart")) then
 							anchorPart = char:FindFirstChild("HumanoidRootPart");
@@ -5514,12 +5521,11 @@
   -- ===== Unlimited Range: отдельная функция для ВСЕГО оружия (не зависит от Rage Silent Aim) =====
   do
 		local UR = Config.UnlimitedRange;
-		local toolOriginals = {};      -- [Tool] = исходный Range.Value
+		local toolOriginals = setmetatable({}, { __mode = "k" });      -- [Tool] = исходный Range.Value
+		local toolAttrOriginals = setmetatable({}, { __mode = "k" });  -- [Tool] = исходный Attribute("Range")
 		local cfgOriginals = {};       -- [ConfigEntry] = исходный Range
-		local upvalueOriginals = {};   -- [fn] = { [idx] = исходный range }
 		local gmHooks = {};
 		local hooksInstalled = false;
-		local connectedRoots = {};
 		local lastApply = 0;
 
 		local function desiredRange()
@@ -5547,13 +5553,24 @@
 		local function applyTool(tool, dist)
 			if not tool or not tool:IsA("Tool") then return end
 			local rv = tool:FindFirstChild("Range");
-			if not rv or not rv:IsA("ValueBase") or type(rv.Value) ~= "number" then return end
-			if dist then
-				if toolOriginals[tool] == nil then toolOriginals[tool] = rv.Value end
-				rv.Value = dist;
-			else
-				local orig = toolOriginals[tool];
-				if orig ~= nil then pcall(function() rv.Value = orig end) end
+			if rv and rv:IsA("ValueBase") and type(rv.Value) == "number" then
+				if dist then
+					if toolOriginals[tool] == nil then toolOriginals[tool] = rv.Value end
+					rv.Value = dist;
+				else
+					local orig = toolOriginals[tool];
+					if orig ~= nil then pcall(function() rv.Value = orig end) end
+				end
+			end
+			local attr = tool:GetAttribute("Range");
+			if type(attr) == "number" then
+				if dist then
+					if toolAttrOriginals[tool] == nil then toolAttrOriginals[tool] = attr end
+					pcall(function() tool:SetAttribute("Range", dist) end);
+				else
+					local orig = toolAttrOriginals[tool];
+					if orig ~= nil then pcall(function() tool:SetAttribute("Range", orig) end) end
+				end
 			end
 		end
 		local function applyConfig(dist)
@@ -5649,9 +5666,41 @@
 			applyToContainer(LocalPlayer:FindFirstChild("Backpack"), dist);
 			applyToContainer(LocalPlayer.Character, dist);
 			applyConfig(dist);
-			applyUpvalues(dist);
 			if dist then installHooks() else revertHooks() end
 		end
+
+		local function watchContainer(container)
+			if not container then return end
+			connectLive(container.ChildAdded, function(child)
+				if UR.Enabled and child:IsA("Tool") then
+					task.defer(function()
+						if UR.Enabled and child.Parent then
+							applyTool(child, desiredRange());
+						end
+					end);
+				end
+			end);
+		end
+		watchContainer(LocalPlayer:FindFirstChild("Backpack"));
+		watchContainer(LocalPlayer.Character);
+		connectLive(LocalPlayer.CharacterAdded, function(char)
+			watchContainer(char);
+			if UR.Enabled then
+				task.defer(function()
+					if UR.Enabled then applyToContainer(char, desiredRange()) end
+				end);
+			end
+		end);
+		connectLive(LocalPlayer.ChildAdded, function(child)
+			if child.Name == "Backpack" then
+				watchContainer(child);
+				if UR.Enabled then
+					task.defer(function()
+						if UR.Enabled then applyToContainer(child, desiredRange()) end
+					end);
+				end
+			end
+		end);
 
 		-- Coalesce updates. No module work during UI construction or config replay.
 		local worker, applied, stopped = nil, false, false;
@@ -5693,21 +5742,6 @@
 			if UR.Enabled then requestApply(); end
 		end, 0, "unlimitedRange.distance");
 
-		local function watchRoot(parent)
-			if not parent or connectedRoots[parent] then return end
-			connectedRoots[parent] = true;
-			connectLive(parent.ChildAdded, function(child)
-				if UR.Enabled then requestApply(); end
-			end);
-		end
-		watchRoot(LocalPlayer:FindFirstChild("Backpack"));
-		watchRoot(LocalPlayer.Character);
-		connectLive(LocalPlayer.ChildAdded, function(child)
-			if child.Name == "Backpack" or child:IsA("Model") then
-				watchRoot(child);
-				requestApply();
-			end
-		end);
 		connectLive(RunService.Heartbeat, function()
 			if not UR.Enabled then return end
 			local now = os.clock();
@@ -6041,6 +6075,27 @@
 			Config.SpecVisible = v;
 			if M.specGuiRef then
 				M.specGuiRef.Enabled = v;
+			end
+		end,
+  });
+  M.createKeybind(settingsLeft, "Staff List Key", {
+		key = Config.StaffToggleKey,
+		initialState = Config.StaffVisible,
+		cfgKey = "settings.staffKey",
+		onKey = function(key)
+			Config.StaffToggleKey = key;
+		end,
+		apply = function(v)
+			Config.StaffVisible = v;
+			if M.staffGuiRef then
+				M.staffGuiRef.Enabled = v;
+			else
+				local p = resolveHuiParent();
+				local g = (p and p:FindFirstChild("StaffListGUI")) or (LocalPlayer and LocalPlayer:FindFirstChild("PlayerGui") and LocalPlayer.PlayerGui:FindFirstChild("StaffListGUI"));
+				if g then
+					M.staffGuiRef = g;
+					g.Enabled = v;
+				end
 			end
 		end,
   });
@@ -9514,6 +9569,8 @@
 		Gui.Name = "StaffListGUI";
 		Gui.ResetOnSpawn = false;
 		Gui.ZIndexBehavior = Enum.ZIndexBehavior.Sibling;
+		Gui.Enabled = (Config.StaffVisible ~= false);
+		M.staffGuiRef = Gui;
 		local okParent = pcall(function() Gui.Parent = resolveHuiParent() end);
 		if (not okParent) or (Gui.Parent == nil) then
 			Gui.Parent = LocalPlayer:WaitForChild("PlayerGui");
@@ -9664,7 +9721,7 @@
 		local lastStaffRefresh = 0;
 		conn = connectLive(RunService.Heartbeat, function()
 			if M.SAEnv.emolineUnloaded then return end
-			Gui.Enabled = true;
+			Gui.Enabled = (Config.StaffVisible ~= false);
 			local now = os.clock();
 			if (now - lastStaffRefresh) < 0.4 then return; end
 			lastStaffRefresh = now;
