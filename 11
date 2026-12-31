@@ -225,143 +225,317 @@
 
   emolineGenv.emolineUnload = fullUnload;
   emolineGenv._emolineUnloadCurrent = fullUnload;
-  -- ===== Anti-cheat muter (Exams) =====
-  -- Два античита:
-  -- AC#1: Framework/_syncBuffer — LogService.MessageOut + GetLogHistory repeat,
-  --        шлёт evidence через MainEvent:FireServer
-  -- AC#2: AnimationBlendController* (ExamsAC) — sweep/mouse/size checks,
-  --        шлёт репорты через ExamsReport:FireServer
-  -- Подход: setupvalue (без hookmetamethod, без hookfunction на closure).
-  -- AC#1: зануляем MainEvent_2 upvalue в _syncBuffer -> не может FireServer
-  -- AC#2: ставим u67=true (гасит sweep/report/LogService/aim-strike) И
-  --        дополнительно зануляем сам upvalue ExamsReport (RemoteEvent) —
-  --        reportSize() (size_mismatch при тампере хитбокса/HRP) НЕ проверяет
-  --        u67 перед FireServer, поэтому одного флага недостаточно: зануление
-  --        инстанса рвёт reportSize так же, как MainEvent_2 рвёт AC#1.
+  -- ===== Anti-cheat muter (singleton per VM, не стакается при Unload/повторном запуске) =====
   local function muteAntiCheat()
+		if emolineGenv._emolineScriptGen ~= _scriptGen or emolineGenv.emolineUnloaded then return; end
+		local nowClock = os.clock();
+		if (tonumber(emolineGenv._emolineAcMuteLockUntil) or 0) > nowClock then return; end
+		emolineGenv._emolineAcMuteLockUntil = nowClock + 15;
 		pcall(function()
-			-- AC #1: _syncBuffer — зануляем RemoteEvent upvalue
+			-- AC #1 (Framework _syncBuffer): один стабильный hookfunction на всю сессию.
+			-- _syncBuffer содержит обе строки "gravity_tamper" и "proto_log" и больше нигде они вместе не встречаются.
+			-- hookfunction правит функцию на месте -> shared._rc и upvalue _syncBuffer в MessageOut/цикле
+			-- автоматически продолжают ссылаться на ту же (уже заглушенную) функцию.
+			-- Upvalue'ы MainEvent / FireServer не трогаем. На Unload хук не снимаем -> повторный запуск
+			-- видит st.hooked == true и НЕ вызывает hookfunction повторно.
 			pcall(function()
-				local syncBuf = filtergc("function", { Constants = { "evidence", "proto_log" } }, true);
-				if not syncBuf then
-					syncBuf = filtergc("function", { Constants = { "evidence" } }, true);
+				if type(hookfunction) ~= "function" then return; end
+				local st = rawget(emolineGenv, "_emolineFrameworkMute");
+				if type(st) ~= "table" then
+					st = { hooked = false, noop = function(...) return; end, syncBuf = nil };
+					rawset(emolineGenv, "_emolineFrameworkMute", st);
 				end
-				if syncBuf then
-					local ups = getupvalues(syncBuf);
-					for i, v in ipairs(ups) do
-						if type(v) == "userdata" and typeof(v) == "Instance" and v.ClassName == "RemoteEvent" then
-							setupvalue(syncBuf, i, nil);
-							break;
-						end
+				local syncBuf = st.syncBuf;
+				if type(syncBuf) ~= "function" and type(filtergc) == "function" then
+					pcall(function()
+						local res = filtergc("function", { Constants = { "gravity_tamper", "proto_log" } }, true);
+						if type(res) == "function" then syncBuf = res; end
+					end);
+					if type(syncBuf) ~= "function" then
+						pcall(function()
+							local res = filtergc("function", { Constants = { "gravity_tamper" } }, true);
+							if type(res) == "function" then syncBuf = res; end
+						end);
 					end
+					if type(syncBuf) == "function" then st.syncBuf = syncBuf; end
+				end
+				if type(syncBuf) ~= "function" then
+					pcall(function()
+						local sh = (type(getrenv) == "function" and getrenv().shared) or rawget(_G, "shared");
+						if type(sh) == "table" and type(rawget(sh, "_rc")) == "function" then
+							syncBuf = rawget(sh, "_rc");
+						end
+					end);
+					if type(syncBuf) == "function" then st.syncBuf = syncBuf; end
+				end
+				if type(syncBuf) == "function" then
+					if not st.hooked then
+						local okH = pcall(hookfunction, syncBuf, st.noop);
+						st.hooked = (okH == true);
+					end
+					pcall(function()
+						local sh = (type(getrenv) == "function" and getrenv().shared) or rawget(_G, "shared");
+						if type(sh) == "table" and rawget(sh, "_rc") ~= syncBuf then
+							rawset(sh, "_rc", syncBuf);
+						end
+					end);
 				end
 			end);
-			-- AC #2: ExamsAC — ставим u67=true (boolean upvalue в sweep/report)
+			-- MessageOut подписки Framework: отключаем идемпотентно (уже отключённые пропускаем).
 			pcall(function()
-				local sweepFn = filtergc("function", { Constants = { "HitboxMult" } }, true);
-				if not sweepFn then
-					sweepFn = filtergc("function", { Constants = { "Mouse.Hit off the cursor ray %dx in a row" } }, true);
-				end
-				if sweepFn then
-					local ups = getupvalues(sweepFn);
-					local foundBool, foundRemote = false, false;
-					for i, v in ipairs(ups) do
-						if (not foundBool) and (type(v) == "boolean") then
-							setupvalue(sweepFn, i, true);
-							foundBool = true;
-						elseif (not foundRemote) and (type(v) == "userdata") and (typeof(v) == "Instance") and (v.ClassName == "RemoteEvent") then
-							setupvalue(sweepFn, i, nil);
-							foundRemote = true;
-						end
-						if foundBool and foundRemote then
-							break;
-						end
-					end
-				end
-			end);
-			-- Глушим MessageOut-соединения обоих AC (пересоздаются игрой — повторяем)
-			pcall(function()
+				if type(getconnections) ~= "function" then return; end
 				local LogService = game:GetService("LogService");
 				local cons = getconnections(LogService.MessageOut);
 				for _, c in ipairs(cons) do
-					local fn = c.Function or c.Thread;
+					local fn = c.Function;
 					if fn then
 						local ok, src = pcall(debug.info, fn, "s");
-						if ok and src then
-							src = tostring(src);
-							if src:find("Framework", 1, true) or src:find("AnimationBlendController", 1, true) then
-								c:Disable();
-							end
+						if ok and src and tostring(src):find("Framework", 1, true) then
+							local isEnabled = true;
+							pcall(function() if c.Enabled == false then isEnabled = false; end end);
+							if isEnabled then pcall(function() c:Disable(); end); end
 						end
 					end
 				end
 			end);
-			-- AC #3: Actor anti-cheat (PlayerScripts Actor, Overlay1711/Shared/Net) — neutralize report paths
-			-- Runs in actor context; does NOT touch namecall/metamethod hooks.
+			-- AC #2 (Actor в PlayerScripts). LocalScript'ы и Actor не выключаем: цикл пишет BlendTime,
+			-- без него Modules.Shared перестанет отвечать на PONG (серверный кик).
+			-- Все объекты патча (noop, stub, обёртка Shared.send) создаются ОДИН РАЗ на VM актора.
 			pcall(function()
-				local actor = (getactors and getactors()[1]) or nil;
-				if not actor or not run_on_actor then return; end
-				run_on_actor(actor, [=[
-					local noop = function() end
-					local stub = {
-						FireServer = noop,
-						FireClient = noop,
-						OnServerEvent = { Connect = function() return { Disconnect = noop } end },
-					}
-					local Shared = filtergc("table", { Keys = { "report", "send", "sendVerify" } }, true)
-					local Net = filtergc("table", { Keys = { "report", "sync", "HELLO" } }, true)
-					if type(Shared) ~= "table" or type(Net) ~= "table" then return end
-					local R = Net.report
-					if Shared.report ~= noop then Shared.report = noop end
-					if Shared.send ~= noop then Shared.send = noop end
-					if Shared.sendVerify ~= noop then Shared.sendVerify = noop end
-					if Net.report ~= stub then Net.report = stub end
-					if R ~= nil then
-						local fns = filtergc("function", { Upvalues = { R } }, false)
-						if type(fns) == "table" then
-							for _, fn in ipairs(fns) do
-								local ups = debug.getupvalues(fn)
-								for idx, val in ipairs(ups) do
-									if rawequal(val, R) then
-										pcall(debug.setupvalue, fn, idx, stub)
-									end
+				if type(getactors) ~= "function" or type(run_on_actor) ~= "function" then return end
+				local lp = game:GetService("Players").LocalPlayer
+				local ps = lp and lp:FindFirstChildOfClass("PlayerScripts")
+				local function isAcActor(inst)
+					if not (inst and typeof(inst) == "Instance" and inst:IsA("Actor")) then return false end
+					local mods = inst:FindFirstChild("Modules")
+					if not (mods and mods:IsA("Folder")) then return false end
+					return (mods:FindFirstChild("Shared") ~= nil
+						and mods:FindFirstChild("Net") ~= nil
+						and mods:FindFirstChild("Detect") ~= nil)
+				end
+
+				local targets, seenActors = {}, {}
+				local okA, actorsList = pcall(getactors)
+				if okA and type(actorsList) == "table" then
+					for _, a in ipairs(actorsList) do
+						if not seenActors[a] and isAcActor(a) then
+							seenActors[a] = true
+							table.insert(targets, a)
+						end
+					end
+				end
+				if ps then
+					for _, ch in ipairs(ps:GetChildren()) do
+						if not seenActors[ch] and isAcActor(ch) then
+							seenActors[ch] = true
+							table.insert(targets, ch)
+						end
+					end
+				end
+
+				for _, targetActor in ipairs(targets) do
+					pcall(run_on_actor, targetActor, [=[
+						local actorName = ...
+						local Players = game:GetService("Players")
+						local LogService = game:GetService("LogService")
+						local lp = Players.LocalPlayer
+						local ps = lp and lp:FindFirstChildOfClass("PlayerScripts")
+						local actorInst = ps and ps:FindFirstChild(tostring(actorName or ""))
+						if not (actorInst and actorInst:IsA("Actor")) and ps then
+							for _, ch in ipairs(ps:GetChildren()) do
+								if ch:IsA("Actor") and ch:FindFirstChild("Modules")
+									and ch.Modules:FindFirstChild("Shared")
+									and ch.Modules:FindFirstChild("Net")
+									and ch.Modules:FindFirstChild("Detect") then
+									actorInst = ch
+									break
 								end
 							end
 						end
-					end
-				]=])
-			end);
-			-- Framework _syncBuffer / shared._rc hook (no __namecall)
-			pcall(function()
-				local fw = filtergc("table", { Keys = { "_rc" } }, true);
-				if type(fw) == "table" and type(fw._rc) == "function" then
-					if not (getgenv and getgenv().__emolineRcHooked) then
-						pcall(function()
-							hookfunction(fw._rc, function() return; end);
-						end);
-						if getgenv then getgenv().__emolineRcHooked = true; end
-					end
-					fw._rc = function() return; end;
+						if not (actorInst and actorInst:IsA("Actor")) then return end
+						local modulesFolder = actorInst:FindFirstChild("Modules")
+						if not modulesFolder then return end
+						if type(require) ~= "function" then return end
+
+						local genvActor = (type(getgenv) == "function" and getgenv()) or _G
+						if type(genvActor) ~= "table" then return end
+						-- Мапа состояний по Actor (weak keys): даже если getgenv() общий, состояния разных VM не смешаются.
+						local MAP_KEY = "__emolineAcBypassMap"
+						local map = rawget(genvActor, MAP_KEY)
+						if type(map) ~= "table" then
+							map = setmetatable({}, { __mode = "k" })
+							pcall(rawset, genvActor, MAP_KEY, map)
+						end
+						local st = map[actorInst]
+						if type(st) ~= "table" then
+							st = {}
+							map[actorInst] = st
+						end
+
+						local sharedMod = modulesFolder:FindFirstChild("Shared")
+						local netMod = modulesFolder:FindFirstChild("Net")
+						local detectMod = modulesFolder:FindFirstChild("Detect")
+
+						-- Быстрый идемпотентный путь: только сверка ссылок, без создания функций и GC-сканов.
+						if st.upvaluesPatched == true then
+							if sharedMod then
+								local okS, Shared = pcall(require, sharedMod)
+								if okS and type(Shared) == "table" then
+									if st.noop and rawget(Shared, "report") ~= st.noop then pcall(rawset, Shared, "report", st.noop) end
+									if st.sendFn and rawget(Shared, "send") ~= st.sendFn then pcall(rawset, Shared, "send", st.sendFn) end
+									if rawget(Shared, "_emolineOrigSend") ~= nil then pcall(rawset, Shared, "_emolineOrigSend", nil) end
+								end
+							end
+							if netMod and st.stub then
+								local okN, Net = pcall(require, netMod)
+								if okN and type(Net) == "table" and rawget(Net, "report") ~= st.stub then
+									pcall(rawset, Net, "report", st.stub)
+								end
+							end
+							if detectMod and st.noop then
+								local okD, Detect = pcall(require, detectMod)
+								if okD and type(Detect) == "table" and rawget(Detect, "start") ~= st.noop then
+									pcall(rawset, Detect, "start", st.noop)
+								end
+							end
+							return
+						end
+
+						-- Полная/первичная установка: переиспользует объекты из st, ничего не оборачивает дважды.
+						if st.noop == nil then st.noop = function(...) return end end
+						if st.stub == nil then st.stub = { FireServer = st.noop } end
+						local noop = st.noop
+						local stub = st.stub
+						local getUps = (debug and debug.getupvalues) or getupvalues
+						local setUp = (debug and debug.setupvalue) or setupvalue
+
+						if sharedMod then
+							local okS, Shared = pcall(require, sharedMod)
+							if okS and type(Shared) == "table" then
+								-- Убираем след старой версии мьютерa, если она уже правила этот Shared.
+								local legacyOrig = rawget(Shared, "_emolineOrigSend")
+								if type(legacyOrig) == "function" and rawget(Shared, "send") ~= legacyOrig then
+									pcall(rawset, Shared, "send", legacyOrig)
+								end
+								if legacyOrig ~= nil then pcall(rawset, Shared, "_emolineOrigSend", nil) end
+
+								pcall(rawset, Shared, "report", noop)
+								if st.sendFn == nil and type(rawget(Shared, "send")) == "function" and rawget(Shared, "send") ~= noop then
+									local oldSend = rawget(Shared, "send")
+									local CODE = rawget(Shared, "CODE")
+									local verifyCode = (type(CODE) == "table" and rawget(CODE, "VERIFY")) or 10
+									st.origSharedSend = oldSend
+									st.sendFn = function(code, ...)
+										if code == verifyCode then
+											return oldSend(code, ...)
+										end
+										return nil
+									end
+								end
+								if st.sendFn then pcall(rawset, Shared, "send", st.sendFn) end
+							end
+						end
+
+						if detectMod then
+							local okD, Detect = pcall(require, detectMod)
+							if okD and type(Detect) == "table" and rawget(Detect, "start") ~= noop then
+								pcall(rawset, Detect, "start", noop)
+							end
+						end
+
+						local Net = nil
+						if netMod then
+							local okN, n = pcall(require, netMod)
+							if okN and type(n) == "table" then Net = n end
+						end
+						local reportRemote = st.reportRemote
+						local conf = actorInst:FindFirstChildOfClass("Configuration")
+						local rVal = conf and conf:FindFirstChild("R")
+						if rVal and rVal:IsA("ObjectValue") and typeof(rVal.Value) == "Instance" then
+							reportRemote = rVal.Value
+						elseif not reportRemote and Net and typeof(rawget(Net, "report")) == "Instance" then
+							reportRemote = rawget(Net, "report")
+						end
+						if reportRemote then st.reportRemote = reportRemote end
+						if Net then pcall(rawset, Net, "report", stub) end
+
+						if not st.upvaluesPatched and reportRemote and type(getUps) == "function" and type(setUp) == "function" then
+							if task and task.synchronize then pcall(task.synchronize) end
+							local seen = {}
+							local patchedCount = 0
+							local function patchFn(fn)
+								if type(fn) ~= "function" or seen[fn] then return end
+								seen[fn] = true
+								local okU, ups = pcall(getUps, fn)
+								if not okU or type(ups) ~= "table" then return end
+								for k, v in pairs(ups) do
+									if type(k) == "number" and k <= 64 and rawequal(v, reportRemote) then
+										if pcall(setUp, fn, k, stub) then patchedCount = patchedCount + 1 end
+									end
+								end
+							end
+							local function scanList(list, cap)
+								if type(list) ~= "table" then return end
+								local n = 0
+								for _, fn in pairs(list) do
+									n = n + 1
+									if n > cap then break end
+									patchFn(fn)
+								end
+							end
+
+							if type(filtergc) == "function" then
+								local q1, q2 = nil, nil
+								pcall(function() q1 = filtergc("function", { Upvalues = { reportRemote } }, false) end)
+								pcall(function() q2 = filtergc("function", { Upvalues = { report = reportRemote } }, false) end)
+								scanList(q1, 3000)
+								scanList(q2, 3000)
+
+								local names = { "reportSize", "sweep", "onSizeChanged", "watchPart", "watchCharacter", "checkCheatAttr" }
+								for _, nm in ipairs(names) do
+									local res = nil
+									pcall(function() res = filtergc("function", { Name = nm }, false) end)
+									scanList(res, 300)
+								end
+
+								local consts = {
+									"Mouse.Hit off the cursor ray %dx in a row",
+									"self-weld on ",
+									"HitboxMult",
+								}
+								for _, c in ipairs(consts) do
+									local res = nil
+									pcall(function() res = filtergc("function", { Constants = { c } }, false) end)
+									scanList(res, 1500)
+								end
+							end
+
+							if type(getconnections) == "function" then
+								pcall(function()
+									for _, conn in ipairs(getconnections(LogService.MessageOut)) do
+										if conn and conn.Function then patchFn(conn.Function) end
+									end
+								end)
+							end
+
+							-- Ставим флаг, только если upvalue report нашли (patchedCount > 0);
+							-- иначе следующий тик повторит проверку (всё равно без создания новых объектов).
+							if patchedCount > 0 then
+								st.upvaluesPatched = true
+							end
+						end
+					]=], targetActor.Name)
 				end
-				-- also cover shared.rc name if present
-				pcall(function()
-					local st = (getrenv and getrenv().shared) or rawget(_G, "shared");
-					if type(st) == "table" and type(st.rc) == "function" then
-						pcall(function() hookfunction(st.rc, function() return; end); end);
-						st.rc = function() return; end;
-					end
-				end);
 			end);
 		end);
+		emolineGenv._emolineAcMuteLockUntil = 0;
   end
   task.spawn(muteAntiCheat);
   emolineGenv.emolineAcMuted = true;
-  -- Самовосстанавливающийся мьютер: игра пересоздаёт AC (респавн / загрузка персонажа),
-  -- поэтому глушим заново по циклу и сразу после появления персонажа.
   task.spawn(function()
 		while task.wait(2) do
-			if emolineGenv.emolineUnloaded then break; end
-  task.spawn(muteAntiCheat)
+			if emolineGenv.emolineUnloaded or emolineGenv._emolineScriptGen ~= _scriptGen then break; end
+			task.spawn(muteAntiCheat);
 		end
   end);
   pcall(function()
@@ -369,8 +543,8 @@
 		if lp then
 			local conn = lp.CharacterAdded:Connect(function()
 				task.wait(1);
-				if emolineGenv.emolineUnloaded or emolineGenv.emolineRunning == false then return; end
-  task.spawn(muteAntiCheat)
+				if emolineGenv._emolineScriptGen ~= _scriptGen or emolineGenv.emolineUnloaded or emolineGenv.emolineRunning == false then return; end
+				task.spawn(muteAntiCheat);
 			end);
 			trackConn(conn);
 		end
@@ -961,6 +1135,11 @@
 			end
 		end);
 		while not done do
+			if emolineGenv.emolineUnloaded or emolineGenv._emolineScriptGen ~= _scriptGen then
+				pcall(function() shimmerConn:Disconnect(); end);
+				pcall(function() gui:Destroy(); end);
+				return "__EMOLINE_ABORTED__";
+			end
 			task.wait(0.1);
 		end
 		pcall(function() shimmerConn:Disconnect(); end);
@@ -1032,6 +1211,9 @@
 			end);
 		end);
 		key = promptForKey();
+		if key == "__EMOLINE_ABORTED__" then
+			return false;
+		end
 		fromPrompt = true;
 		if (type(key) ~= "string") or (key == "") then
 			send_webhook_embed("UNAUTHORIZED INJECTION (no key) - " .. playerName, 15158332);
@@ -1927,10 +2109,9 @@
 			state.updatedAt = now
 		end
 
-		-- ===== Mouse.Hit hook (only Hit is replaced, nothing else) =====
+		-- ===== Mouse.Hit hook (singleton на всю сессию — никогда не оборачивает свою обёртку) =====
 		local mouse = LocalPlayerS:GetMouse()
 		local hooked = false
-		local oldIndex = nil
 
 		local function isCallerOurs()
 			if type(checkcaller) == "function" then
@@ -1948,39 +2129,71 @@
 			return fn
 		end
 
+		local function writeMtIndex(value)
+			if type(getrawmetatable) == "function" and type(setreadonly) == "function" then
+				local okMt, mt = pcall(getrawmetatable, game)
+				if okMt and type(mt) == "table" then
+					pcall(setreadonly, mt, false)
+					local okW = pcall(function() mt.__index = value end)
+					pcall(setreadonly, mt, true)
+					return okW
+				end
+			end
+			return false
+		end
+
+		local ctrl = rawget(emolineGenv, "__emolineIndexHook")
+
 		local function installHook()
+			if type(ctrl) == "table" and type(ctrl.orig) == "function" and type(ctrl.wrapper) == "function" then
+				-- Контроллер уже существует: переиспользуем ТЕ ЖЕ orig и wrapper, только подставляем state.
+				ctrl.state = state
+				ctrl.mouse = mouse
+				ctrl.isCallerOurs = isCallerOurs
+				local ok = writeMtIndex(ctrl.wrapper)
+				hooked = ok
+				SA.emolineSilentAimHooked = ok
+				return ok
+			end
+
+			local newCtrl = { orig = nil, wrapper = nil, state = state, mouse = mouse, isCallerOurs = isCallerOurs, method = "rawmt" }
 			local function tramp(self, key)
-				if key == "Hit" and self == mouse and state.active and not isCallerOurs() then
-					local pos = state.position
+				local c = newCtrl
+				local st = c.state
+				if st and key == "Hit" and self == c.mouse and st.active and not c.isCallerOurs() then
+					local pos = st.position
 					if typeof(pos) == "Vector3" then
-						if typeof(state.aimVel) == "Vector3" and state.updatedAt then
-							pos = pos + state.aimVel * math.clamp(os.clock() - state.updatedAt, 0, 0.05)
+						if typeof(st.aimVel) == "Vector3" and st.updatedAt then
+							pos = pos + st.aimVel * math.clamp(os.clock() - st.updatedAt, 0, 0.05)
 						end
 						return CFrame.new(pos)
 					end
 				end
-				return oldIndex(self, key)
+				return c.orig(self, key)
 			end
 			local wrapped = wrap(tramp)
+			newCtrl.wrapper = wrapped
+
 			local ok = false
 			if type(getrawmetatable) == "function" and type(setreadonly) == "function" then
 				local okMt, mt = pcall(getrawmetatable, game)
 				if okMt and type(mt) == "table" and type(mt.__index) == "function" then
-					local prev = mt.__index
-					pcall(setreadonly, mt, false)
-					local okWrite = pcall(function()
-						oldIndex = prev
-						mt.__index = wrapped
-					end)
-					pcall(setreadonly, mt, true)
-					ok = okWrite
+					newCtrl.orig = mt.__index
+					newCtrl.method = "rawmt"
+					ok = writeMtIndex(wrapped)
 				end
 			end
 			if not ok and type(hookmetamethod) == "function" then
-				local okHook = pcall(function()
-					oldIndex = hookmetamethod(game, "__index", wrapped)
-				end)
-				ok = okHook and type(oldIndex) == "function"
+				local okHook, ret = pcall(hookmetamethod, game, "__index", wrapped)
+				if okHook and type(ret) == "function" and ret ~= wrapped then
+					newCtrl.orig = ret
+					newCtrl.method = "hookmeta"
+					ok = true
+				end
+			end
+			if ok and newCtrl.orig then
+				ctrl = newCtrl
+				rawset(emolineGenv, "__emolineIndexHook", ctrl)
 			end
 			hooked = ok
 			SA.emolineSilentAimHooked = ok
@@ -2072,16 +2285,24 @@
 				fovCircle = nil
 				PSettings.FOVCircle = nil
 			end
-			if hooked and type(unhookmetamethod) == "function" and oldIndex then
-				pcall(function() unhookmetamethod(game, "__index", oldIndex) end)
-			end
-			if hooked and type(getrawmetatable) == "function" and oldIndex then
-				local okMt, mt = pcall(getrawmetatable, game)
-				if okMt and type(mt) == "table" and type(setreadonly) == "function" then
-					pcall(setreadonly, mt, false)
-					pcall(function() mt.__index = oldIndex end)
-					pcall(setreadonly, mt, true)
+			if hooked then
+				local c = rawget(emolineGenv, "__emolineIndexHook")
+				if type(c) == "table" and c.state == state then
+					c.state = nil
 				end
+				if type(c) == "table" and type(c.orig) == "function" and type(c.wrapper) == "function" then
+					local needRestore = true
+					if type(getrawmetatable) == "function" then
+						local okMt, mt = pcall(getrawmetatable, game)
+						if okMt and type(mt) == "table" and mt.__index ~= c.wrapper then
+							needRestore = false
+						end
+					end
+					if needRestore and not writeMtIndex(c.orig) and type(hookmetamethod) == "function" then
+						pcall(function() hookmetamethod(game, "__index", c.orig) end)
+					end
+				end
+				hooked = false
 			end
 		end)
 
@@ -2163,7 +2384,7 @@
   local RFUsedCapture = false;
   local function RapidFireSpamLoop()
 		RFUsedCapture = false;
-		while RapidFireHolding and Config.Utility.RapidFire.Enabled and not SAEnv.emolineUnloaded do
+		while RapidFireHolding and Config.Utility.RapidFire.Enabled and not SAEnv.emolineUnloaded and emolineGenv._emolineScriptGen == _scriptGen do
 			-- Don't fight the 3-shot burst or a weapon swap for the equipped tool:
 			-- activating mid-swap makes Satchel lose/duplicate hotbar slots.
 			if SAEnv.emolineBurstBusy or SAEnv.emolineWeaponSwapBusy then
@@ -5166,75 +5387,63 @@
 		M.createSlider(hbSec, "Hitbox Size Z", 0, 50, HB1V1.SizeZ, function(v)
 			HB1V1.SizeZ = v;
 		end, 1, "combat.hitbox1v1.sizeZ");
-		local frames = {}; -- [player] = { fill, outline, lastSize, lastColor, lastAnchor }
-		local origSizes = {}; -- [Player] = Vector3
+		-- Схема: меняем только Hitbox.Size у выбранных целей (HRP, OriginalSize и CanCollide не трогаем).
+		-- Проверка размера в акторе шлёт репорты через Net.report (код 6) и BoxHandleAdornment (код 1) —
+		-- эти репорт-пути закрыты мьютером выше; контур рисуем одним SelectionBox вне модели персонажа.
+		local frames = {}; -- [player] = { box }
+		local expanded = {}; -- [BasePart] = origSize (Vector3)
+
 		local function removeFrame(player)
 			local rec = frames[player];
 			if rec then
 				frames[player] = nil;
-				if rec.fill then pcall(function() rec.fill:Destroy() end); end
-				if rec.outline then pcall(function() rec.outline:Destroy() end); end
+				if rec.box then pcall(function() rec.box:Destroy() end); end
 			end
 		end
 
-
-		-- Рисовка ровно как в референсе backup (2).lua: BoxHandleAdornment (заливка)
-		-- + SelectionBox (рамка), оба на HumanoidRootPart с Adornee = hrp.
-		-- SelectionBox рисуется по Adornee.Size: серверный Hitbox игра локально
-		-- сбрасывает к OriginalSize (поэтому рамка оставалась маленькой), а HRP
-		-- не сбрасывается - контур и размер хитбокса всегда совпадают.
-		-- ??? ? ??????? backup (2).lua: ????????? HRP (?? Hitbox-????) ? ?? ??????? OriginalSize.
-		-- ?????? ? ???? ???? ????? ?? mismatch Hitbox.Size != Hitbox.OriginalSize.Value,
-		-- ??????? Hitbox-???? ?????? ?? ???????.
-		local function restorePlayer(player)
-			removeFrame(player);
-			local char = player and player.Character;
-			local hrp = char and char:FindFirstChild("HumanoidRootPart");
-			local orig = origSizes[player];
-			if hrp and hrp:IsA("BasePart") and orig then
-				pcall(function()
-					hrp.Size = orig;
-					hrp.CanCollide = true;
-				end);
+		local function expandPart(part, size, keep)
+			keep[part] = true;
+			if expanded[part] == nil then
+				expanded[part] = part.Size;
 			end
-			origSizes[player] = nil;
+			if (part.Size - size).Magnitude > 0.01 then
+				pcall(function() part.Size = size; end);
+			end
 		end
+
+		local function restorePart(part)
+			local origSize = expanded[part];
+			if origSize == nil then return; end
+			expanded[part] = nil;
+			if part and part.Parent then
+				pcall(function() part.Size = origSize; end);
+			end
+		end
+
 		local function cleanup()
-			for _, pl in ipairs(PlayersSvc:GetPlayers()) do
-				restorePlayer(pl);
-			end
 			for pl in pairs(frames) do removeFrame(pl); end
-			for pl in pairs(origSizes) do origSizes[pl] = nil; end
+			local parts = {};
+			for part in pairs(expanded) do parts[#parts + 1] = part; end
+			for _, part in ipairs(parts) do restorePart(part); end
 		end
 
-		local function ensureAdorn(player, anchor, size, color)
+		local function ensureBox(player, anchor, color)
 			local rec = frames[player];
 			if not rec then
-				local fill = Instance.new("BoxHandleAdornment");
-				fill.Name = "HitboxOutline";
-				fill.Transparency = 0.9;
-				fill.AlwaysOnTop = false;
-				fill.ZIndex = 0;
-				local outline = Instance.new("SelectionBox");
-				outline.Name = "ForcefieldEffect";
-				outline.LineThickness = 0.02;
-				outline.Transparency = 0.3;
-				rec = { fill = fill, outline = outline };
+				local box = Instance.new("SelectionBox");
+				box.Name = "ForcefieldEffect";
+				box.LineThickness = 0.02;
+				box.Transparency = 0.3;
+				box.SurfaceTransparency = 0.9;
+				pcall(function() box.Parent = CoreGui; end);
+				if not box.Parent then pcall(function() box.Parent = resolveHuiParent(); end); end
+				rec = { box = box };
 				frames[player] = rec;
 			end
-			if rec.lastSize ~= size or rec.lastAnchor ~= anchor then
-				rec.outline.Adornee = nil;
-				rec.outline.Adornee = anchor;
-				rec.fill.Adornee = nil;
-				rec.fill.Adornee = anchor;
-				rec.lastSize = size;
-				rec.lastAnchor = anchor;
-			end
-			rec.fill.Size = size;
-			rec.fill.Color3 = color;
-			rec.outline.Color3 = color;
-			if rec.fill.Parent ~= anchor then rec.fill.Parent = anchor; end
-			if rec.outline.Parent ~= anchor then rec.outline.Parent = anchor; end
+			local box = rec.box;
+			if box.Adornee ~= anchor then box.Adornee = anchor; end
+			box.Color3 = color;
+			box.SurfaceColor3 = color;
 		end
 
 		local function getTargetCharacter(player)
@@ -5254,7 +5463,7 @@
 
 		local update = connectLive(RunService.Heartbeat, function()
 			if M.SAEnv.emolineUnloaded or not M.cfgState.ready or not HB1V1.Enabled then
-				if next(frames) or next(origSizes) then cleanup(); end
+				if next(frames) or next(expanded) then cleanup(); end
 				return;
 			end
 			local size = Vector3.new(
@@ -5264,39 +5473,44 @@
 			);
 			local showOutline = HB1V1.ShowOutline == true;
 			local color = HB1V1.Color;
+			if size.Magnitude < 0.01 then
+				if next(frames) or next(expanded) then cleanup(); end
+				return;
+			end
+			if not showOutline then
+				for pl in pairs(frames) do removeFrame(pl); end
+			end
+			local keep = {};
 			for _, player in ipairs(PlayersSvc:GetPlayers()) do
 				local char, root = getTargetCharacter(player);
 				if not root then
-					restorePlayer(player);
+					removeFrame(player);
 				else
-					if size.Magnitude > 0.01 then
-						if not origSizes[player] then
-							origSizes[player] = root.Size;
-						end
-						pcall(function()
-							root.CanCollide = false;
-							root.Size = size;
-						end);
+					local hb = char:FindFirstChild("Hitbox");
+					if hb and hb:IsA("BasePart") then
+						expandPart(hb, size, keep);
 						if showOutline then
-							ensureAdorn(player, root, size, color);
-						else
-							removeFrame(player);
+							ensureBox(player, hb, color);
 						end
 					else
-						restorePlayer(player);
+						removeFrame(player);
 					end
 				end
 			end
+			local stale = {};
+			for part in pairs(expanded) do
+				if not keep[part] then stale[#stale + 1] = part; end
+			end
+			for _, part in ipairs(stale) do restorePart(part); end
 		end);
 		connectLive(PlayersSvc.PlayerRemoving, function(player)
-			restorePlayer(player);
+			removeFrame(player);
 		end);
 		table.insert(emolineGenv._emolineUnloadCallbacks, function()
 			update:Disconnect();
 			cleanup();
 		end);
 	end
-
   -- ===== Unlimited Range: отдельная функция для ВСЕГО оружия (не зависит от Rage Silent Aim) =====
   do
 		local UR = Config.UnlimitedRange;
@@ -5504,7 +5718,10 @@
 			stopped = true;
 			if worker then pcall(task.cancel, worker); worker = nil; end
 			UR.Enabled = false;
-			if applied then applyAll(); end
+			if applied then pcall(applyAll); end
+			pcall(revertHooks);
+			pcall(function() applyConfig(nil); end);
+			pcall(function() applyUpvalues(nil); end);
 		end);
   end
 
@@ -6008,7 +6225,7 @@
   M.createTabButton("Settings", "settings", M.SettingsPage);
   task.spawn(function()
 		while task.wait(0.1) do
-			if M.SAEnv.emolineUnloaded then break; end
+			if M.SAEnv.emolineUnloaded or emolineGenv._emolineScriptGen ~= _scriptGen then break; end
 			if Config.Utility.AutoReload then
 				AutoReload();
 			end
@@ -6283,7 +6500,7 @@
   task.spawn(function()
 		while true do
 			RunService.Heartbeat:Wait();
-			if M.SAEnv.emolineUnloaded then break; end
+			if M.SAEnv.emolineUnloaded or emolineGenv._emolineScriptGen ~= _scriptGen then break; end
 			if not Config.Trigger.Active then continue; end
 			if Config.Trigger.FovTriggerActive then continue; end
 			if Config.Trigger.TriggerMode ~= "Mode 1" then continue; end
@@ -6422,7 +6639,7 @@
 		end
 		while true do
 			RunService.Heartbeat:Wait();
-			if M.SAEnv.emolineUnloaded then break; end
+			if M.SAEnv.emolineUnloaded or emolineGenv._emolineScriptGen ~= _scriptGen then break; end
 			if Config.Trigger.TriggerMode ~= "Mode 2" then continue; end
 			if not Config.Trigger.Active then continue; end
 			if Config.Trigger.FovTriggerActive then continue; end
@@ -6833,14 +7050,14 @@
 				-- Keep the pSilent gate open until every follow-up shot has fired;
 				-- a fixed 0.08s timer released it before shots 2 and 3.
 				local armAt = tick() + 0.05;
-				while not M.SAEnv.emolineUnloaded and tick() < armAt do
+				while not M.SAEnv.emolineUnloaded and emolineGenv._emolineScriptGen == _scriptGen and tick() < armAt do
 					if M.SAEnv.emolineBurstBusy then break end
 					task.wait();
 				end
 				local releaseAt = tick() + 0.08;
 				-- Hard cap: a stuck Rapid Fire / swap flag must not hold the bridge forever.
 				local maxReleaseAt = tick() + 1.0;
-				while not M.SAEnv.emolineUnloaded do
+				while not M.SAEnv.emolineUnloaded and emolineGenv._emolineScriptGen == _scriptGen do
 					if (not M.SAEnv.emolineFovTriggerEnabled) or (not (Config.SilentAim and Config.SilentAim.Enabled == true)) then break end
 					if M.SAEnv.emolineBurstBusy or M.SAEnv.emolineRapidFireHolding or M.SAEnv.emolineWeaponSwapBusy then
 						releaseAt = tick() + 0.08;
@@ -6848,7 +7065,7 @@
 					if tick() >= releaseAt or tick() >= maxReleaseAt then break end
 					task.wait(0.02);
 				end
-				if not M.SAEnv.emolineUnloaded then
+				if not M.SAEnv.emolineUnloaded and emolineGenv._emolineScriptGen == _scriptGen then
 					endFovTriggerSilent();
 				end
 			end);
@@ -6858,7 +7075,7 @@
   task.spawn(function()
 		while true do
 			RunService.Heartbeat:Wait();
-			if M.SAEnv.emolineUnloaded then break; end
+			if M.SAEnv.emolineUnloaded or emolineGenv._emolineScriptGen ~= _scriptGen then break; end
 			if not Config.Trigger.Active then continue; end
 			if not Config.Trigger.FovTriggerActive then continue; end
 			if not M.SAEnv.emolineFovTriggerEnabled then continue; end
