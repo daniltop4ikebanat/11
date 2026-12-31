@@ -1578,6 +1578,8 @@
   end
 
   local PSettings = {
+		Mode = makeSaOption("Legit"),
+		RageJitter = makeSaOption(0),
 		Enabled = makeSaToggle(Config.SilentAim.Enabled),
 		TargetMode = makeSaOption(Config.SilentAim.TargetMode),
 		HitPart = makeSaOption(Config.SilentAim.HitPart),
@@ -1889,17 +1891,17 @@
 			local torso = upperTorso or character:FindFirstChild("Torso")
 			local root = getRoot(character)
 
-			-- Hitbox mode: aim on the root-centred virtual 4x5x4 box, not on small body parts.
-			if isHitboxMode() then
-				if root then return { root } end
-				return { torso or head }
-			end
 			if partMode == "Head" then
 				return { head or torso or root }
 			elseif partMode == "Torso" then
 				return { torso or root or head }
 			elseif partMode == "Root" then
 				return { root or torso or head }
+			end
+			-- Hitbox mode with "Closest": aim on the root-centred virtual 4x5x4 box.
+			if isHitboxMode() then
+				if root then return { root } end
+				return { torso or head }
 			end
 			local parts = {}
 			for _, part in ipairs({ head, torso, root, lowerTorso, upperTorso }) do
@@ -2057,6 +2059,58 @@
 				end
 			end
 
+			local mode = (PSettings.Mode and PSettings.Mode.Value) or "Legit"
+			if mode == "Rage" then
+				local bestPlr, bestPart, bestPos, bestPx, bestVel, bestChar
+				for _, plr in ipairs(PlayersS:GetPlayers()) do
+					if isValidTarget(plr) and (not targetOnly or GetPlayerMode(plr.Name) ~= MODE_OFF) then
+						local char = getChar(plr)
+						local root = char and getRoot(char)
+						if root and (root.Position - origin).Magnitude <= maxRange then
+							local rageParts = { char:FindFirstChild("Head"), char:FindFirstChild("UpperTorso") or char:FindFirstChild("Torso"), char:FindFirstChild("LowerTorso") }
+							for _, part in ipairs(rageParts) do
+								if part and hasLineOfSight(origin, part, char) then
+									local sp = camera:WorldToViewportPoint(part.Position)
+									if sp.Z > 0 then
+										local px = (Vector2.new(sp.X, sp.Y) - cursor).Magnitude
+										local angle = fovAngle(part.Position)
+										if (not useFov or angle <= halfFovRad) and (not bestPx or px < bestPx) then
+											bestPlr, bestPart, bestPos, bestPx, bestVel, bestChar = plr, part, part.Position, px, getTrackedVelocity(plr, part), char
+										end
+									end
+								end
+							end
+						end
+					end
+				end
+				if not bestPlr then
+					clearState()
+					return
+				end
+				local jitterRatio = math.clamp(tonumber(PSettings.RageJitter and PSettings.RageJitter.Value) or 0, 0, 1)
+				if jitterRatio > 0 and bestPart then
+					local half = bestPart.Size * (0.5 * jitterRatio)
+					local offset = Vector3.new(
+						(math.random() * 2 - 1) * half.X,
+						(math.random() * 2 - 1) * half.Y,
+						(math.random() * 2 - 1) * half.Z
+					)
+					bestPos = bestPart.CFrame:PointToWorldSpace(offset)
+				end
+				local now = os.clock()
+				state.currentPlayer = bestPlr
+				state.prevPlayer = bestPlr
+				state.prevAt = now
+				state.active = true
+				state.player = bestPlr
+				state.part = bestPart
+				state.character = bestChar
+				state.position = bestPos
+				state.aimVel = bestVel
+				state.updatedAt = now
+				return
+			end
+
 			local candidates = {}
 			for _, plr in ipairs(PlayersS:GetPlayers()) do
 				if isValidTarget(plr) and (not targetOnly or GetPlayerMode(plr.Name) ~= MODE_OFF) then
@@ -2113,6 +2167,17 @@
 		local mouse = LocalPlayerS:GetMouse()
 		local hooked = false
 
+		local StatsS = game:GetService("Stats")
+		local function getPingSec()
+			local ok, val = pcall(function()
+				return StatsS.Network.ServerStatsItem["Data Ping"]:GetValue()
+			end)
+			if ok and type(val) == "number" then
+				return math.clamp(val / 1000, 0, 0.25)
+			end
+			return 0
+		end
+
 		local function isCallerOurs()
 			if type(checkcaller) == "function" then
 				local ok, res = pcall(checkcaller)
@@ -2160,18 +2225,25 @@
 			local function tramp(self, key)
 				local c = newCtrl
 				local st = c.state
-				if st and self == c.mouse and st.active and not c.isCallerOurs() then
-					if key == "Hit" then
-						local pos = st.position
-						if typeof(pos) == "Vector3" then
-							if typeof(st.aimVel) == "Vector3" and st.updatedAt then
-								pos = pos + st.aimVel * math.clamp(os.clock() - st.updatedAt, 0, 0.05)
-							end
-							return CFrame.new(pos)
+				if st and self == c.mouse and not c.isCallerOurs() then
+					local active = st.active
+					local pos = st.position
+					local part = st.part
+					if SAEnv.emolineFovTriggerSilent and SAEnv.emolineFovTriggerTarget and st.player ~= SAEnv.emolineFovTriggerTarget then
+						local fchar = getChar(SAEnv.emolineFovTriggerTarget)
+						local proot = fchar and getRoot(fchar)
+						if proot then
+							active = true
+							pos = proot.Position
+							part = proot
 						end
-					elseif key == "Target" then
-						local part = st.part
-						if typeof(part) == "Instance" and part.Parent then
+					elseif active and typeof(pos) == "Vector3" and typeof(st.aimVel) == "Vector3" and st.updatedAt then
+						pos = pos + st.aimVel * math.clamp((os.clock() - st.updatedAt) + getPingSec() * 0.5, 0, 0.15)
+					end
+					if active then
+						if key == "Hit" and typeof(pos) == "Vector3" then
+							return CFrame.new(pos)
+						elseif key == "Target" and typeof(part) == "Instance" and part.Parent then
 							return part
 						end
 					end
@@ -2208,6 +2280,42 @@
 		end
 
 		installHook()
+
+		-- Direct GunModule.getAim hook for Rage mode (bypasses Mouse.Hit/Target & works in ShiftLock)
+		local origGetAim = nil
+		local gmRef = nil
+		pcall(function()
+			local sharedMods = game:GetService("ReplicatedStorage"):FindFirstChild("SharedModules")
+			local mods = sharedMods and sharedMods:FindFirstChild("Modules")
+			local gmMod = mods and mods:FindFirstChild("GunModule")
+			if gmMod then
+				local okReq, gm = pcall(require, gmMod)
+				if okReq and type(gm) == "table" and type(gm.getAim) == "function" then
+					gmRef = gm
+					origGetAim = gm.getAim
+					gm.getAim = function(origin, rangeArg, ...)
+						if PSettings.Mode and PSettings.Mode.Value == "Rage" and typeof(origin) == "Vector3" then
+							local pos = state.active and state.position or nil
+							if SAEnv.emolineFovTriggerSilent and SAEnv.emolineFovTriggerTarget and state.player ~= SAEnv.emolineFovTriggerTarget then
+								local fchar = getChar(SAEnv.emolineFovTriggerTarget)
+								local proot = fchar and getRoot(fchar)
+								if proot then pos = proot.Position end
+							elseif pos and typeof(state.aimVel) == "Vector3" and state.updatedAt then
+								pos = pos + state.aimVel * math.clamp((os.clock() - state.updatedAt) + getPingSec() * 0.5, 0, 0.15)
+							end
+							if typeof(pos) == "Vector3" then
+								local delta = pos - origin
+								local dist = delta.Magnitude
+								if dist > 1e-4 then
+									return delta.Unit, dist + 5
+								end
+							end
+						end
+						return origGetAim(origin, rangeArg, ...)
+					end
+				end
+			end
+		end)
 
 		-- FOV circle
 		local fovGui = nil
@@ -2775,6 +2883,7 @@
   headerBackdrop.Parent = Header;
   applyCorner(headerBackdrop, 12);
   local headerBottomLine = Instance.new("Frame");
+  headerBottomLine.Visible = false;
   headerBottomLine.BackgroundColor3 = theme.strokeSoft;
   headerBottomLine.BackgroundTransparency = 0.3;
   headerBottomLine.AnchorPoint = Vector2.new(0, 1);
@@ -2875,6 +2984,7 @@
   end);
   local CloseBtn = Instance.new("TextButton");
   CloseBtn.Name = "Close";
+  CloseBtn.Visible = false;
   CloseBtn.AnchorPoint = Vector2.new(1, 0.5);
   CloseBtn.Position = UDim2.new(1, -16, 0.5, 2);
   CloseBtn.Size = UDim2.fromOffset(36, 36);
@@ -5385,13 +5495,13 @@
 		end, function(c)
 			HB1V1.Color = c;
 		end, "combat.hitbox1v1.color", Color3.fromRGB(37, 115, 184));
-		M.createSlider(hbSec, "Hitbox Size X", 0, 50, HB1V1.SizeX, function(v)
+		M.createSlider(hbSec, "Hitbox Size X", 0, 100, HB1V1.SizeX, function(v)
 			HB1V1.SizeX = v;
 		end, 1, "combat.hitbox1v1.sizeX");
-		M.createSlider(hbSec, "Hitbox Size Y", 0, 50, HB1V1.SizeY, function(v)
+		M.createSlider(hbSec, "Hitbox Size Y", 0, 100, HB1V1.SizeY, function(v)
 			HB1V1.SizeY = v;
 		end, 1, "combat.hitbox1v1.sizeY");
-		M.createSlider(hbSec, "Hitbox Size Z", 0, 50, HB1V1.SizeZ, function(v)
+		M.createSlider(hbSec, "Hitbox Size Z", 0, 100, HB1V1.SizeZ, function(v)
 			HB1V1.SizeZ = v;
 		end, 1, "combat.hitbox1v1.sizeZ");
 		-- Схема: меняем только Hitbox.Size у выбранных целей (HRP, OriginalSize и CanCollide не трогаем).
@@ -5474,9 +5584,9 @@
 				return;
 			end
 			local size = Vector3.new(
-				math.clamp(tonumber(HB1V1.SizeX) or 0, 0, 50),
-				math.clamp(tonumber(HB1V1.SizeY) or 0, 0, 50),
-				math.clamp(tonumber(HB1V1.SizeZ) or 0, 0, 50)
+				math.clamp(tonumber(HB1V1.SizeX) or 0, 0, 100),
+				math.clamp(tonumber(HB1V1.SizeY) or 0, 0, 100),
+				math.clamp(tonumber(HB1V1.SizeZ) or 0, 0, 100)
 			);
 			local showOutline = HB1V1.ShowOutline == true;
 			local color = HB1V1.Color;
@@ -5798,6 +5908,25 @@
   M.createDropdown(aimLeft, "Target Mode", { "Hitbox", "Model" }, Config.SilentAim.TargetMode or "Hitbox", function(v)
 		saSetValue("TargetMode", v)
   end, "psilent.TargetMode")
+
+  local rageJitterRow = nil
+  M.createDropdown(aimLeft, "Silent Mode", { "Legit", "Rage" }, "Legit", function(v)
+		saSetValue("Mode", v)
+		if rageJitterRow and rageJitterRow:IsA("GuiObject") then
+			rageJitterRow.Visible = (v == "Rage")
+		end
+  end, "psilent.Mode")
+
+  M.createSlider(aimLeft, "Rage Jitter (%)", 0, 100, 0, function(v)
+		saSetValue("RageJitter", math.clamp(tonumber(v) or 0, 0, 100) / 100)
+  end, 0, "psilent.RageJitter")
+  do
+		local kids = aimLeft:GetChildren()
+		rageJitterRow = kids[#kids]
+		if rageJitterRow and rageJitterRow:IsA("GuiObject") then
+			rageJitterRow.Visible = (PSettings.Mode and PSettings.Mode.Value == "Rage")
+		end
+  end
 
   M.createDropdown(aimLeft, "Hit Part", { "Head", "Torso", "Root", "Closest" }, Config.SilentAim.HitPart or "Closest", function(v)
 		saSetValue("HitPart", v)
